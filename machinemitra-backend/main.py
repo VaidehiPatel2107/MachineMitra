@@ -316,3 +316,213 @@ async def telemetry_websocket_stream(websocket: WebSocket, machine_id: str):
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(machine_id, websocket)
+
+        # --- Add / Update these endpoints in main.py ---
+
+@app.post(
+    "/api/v1/diagnostics/run/{machine_id}",
+    response_model=schemas.DiagnosticRunResponse,
+    tags=["Diagnostics"]
+)
+def run_machine_diagnostics(machine_id: str, db: Session = Depends(get_db)):
+    """
+    Executes automated health audit against latest 15-minute telemetry rollups,
+    evaluates rule-based penalties, logs threshold events, and updates asset health.
+    """
+    machine = db.query(models.Machine).filter(models.Machine.machine_id == machine_id).first()
+    if not machine:
+        raise HTTPException(status_code=404, detail=f"Machine {machine_id} not registered.")
+
+    # Calculate latest 15-minute rolling window aggregate
+    summary = TelemetryAggregator.compute_rolling_aggregate(db, machine_id, "15m")
+    
+    penalties = {}
+    created_events = []
+    total_penalty = 0.0
+
+    # 1. Spindle Vibration Severity Audit
+    if summary.avg_vibration_rms > 2.2:
+        penalty = min(30.0, max(15.0, (summary.avg_vibration_rms - 2.2) * 20.0))
+        penalties["vibration"] = round(penalty, 1)
+        total_penalty += penalty
+        
+        severity = "CRITICAL" if summary.avg_vibration_rms > 3.0 else "WARNING"
+        event = models.MachineEvent(
+            machine_id=machine_id,
+            timestamp=datetime.utcnow(),
+            event_type="EXCESSIVE_VIBRATION",
+            severity=severity,
+            description=f"Vibration RMS threshold exceeded: {summary.avg_vibration_rms} mm/s (Tolerance <= 2.2 mm/s)",
+            health_penalty=round(penalty, 1)
+        )
+        db.add(event)
+        created_events.append(event)
+
+    # 2. Thermal Overrun Audit
+    if summary.avg_temperature > 75.0:
+        penalty = min(25.0, max(10.0, (summary.avg_temperature - 75.0) * 2.5))
+        penalties["temperature"] = round(penalty, 1)
+        total_penalty += penalty
+
+        severity = "CRITICAL" if summary.avg_temperature > 85.0 else "WARNING"
+        event = models.MachineEvent(
+            machine_id=machine_id,
+            timestamp=datetime.utcnow(),
+            event_type="THERMAL_OVERRUN",
+            severity=severity,
+            description=f"Drill head junction thermal overrun: {summary.avg_temperature}°C (Limit <= 75.0°C)",
+            health_penalty=round(penalty, 1)
+        )
+        db.add(event)
+        created_events.append(event)
+
+    # 3. Idle Wastage Audit
+    if summary.minutes_idle > 8.0:
+        penalty = 5.0
+        penalties["idle_wastage"] = penalty
+        total_penalty += penalty
+
+        event = models.MachineEvent(
+            machine_id=machine_id,
+            timestamp=datetime.utcnow(),
+            event_type="IDLE_WASTAGE",
+            severity="INFO",
+            description=f"Machine idle non-productive cycle: {summary.minutes_idle} minutes",
+            health_penalty=penalty
+        )
+        db.add(event)
+        created_events.append(event)
+
+    # Calculate final updated score
+    previous_score = machine.health_score
+    computed_score = max(10.0, min(100.0, 100.0 - total_penalty))
+    machine.health_score = round(computed_score, 1)
+    
+    db.commit()
+
+    return schemas.DiagnosticRunResponse(
+        machine_id=machine_id,
+        diagnostics_timestamp=datetime.utcnow(),
+        previous_health_score=previous_score,
+        updated_health_score=machine.health_score,
+        total_penalty=round(total_penalty, 1),
+        penalties_breakdown=penalties,
+        detected_events=created_events,
+        status="AUDIT_COMPLETE"
+    )
+
+
+@app.get(
+    "/api/v1/diagnostics/events/{machine_id}",
+    response_model=List[schemas.MachineEventOut],
+    tags=["Diagnostics"]
+)
+def get_machine_events(
+    machine_id: str,
+    limit: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db)
+):
+    """Retrieves the recent diagnostic event and threshold breach log entries."""
+    events = (
+        db.query(models.MachineEvent)
+        .filter(models.MachineEvent.machine_id == machine_id)
+        .order_by(models.MachineEvent.timestamp.desc())
+        .limit(limit)
+        .all()
+    )
+    return events
+
+
+@app.get(
+    "/api/v1/maintenance/history/{machine_id}",
+    response_model=List[schemas.MaintenanceLogOut],
+    tags=["Maintenance"]
+)
+def get_maintenance_history(
+    machine_id: str,
+    limit: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db)
+):
+    """Retrieves chronological maintenance and inspection logs."""
+    logs = (
+        db.query(models.MaintenanceLog)
+        .filter(models.MaintenanceLog.machine_id == machine_id)
+        .order_by(models.MaintenanceLog.logged_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return logs
+
+# --- Helper: Industrial Tariff & Idle Energy Calculator ---
+def compute_energy_and_idle_loss(
+    total_kwh: float,
+    minutes_idle: float,
+    minutes_running: float,
+    idle_power_draw_kw: float = 1.65,
+    tariff_inr_per_kwh: float = 8.50
+) -> dict:
+    """
+    Computes idle power loss, productive power, and direct financial loss in INR.
+    - idle_power_draw_kw: Average idle power consumed by MM-DRL-001 (1.65 kW nominal)
+    - tariff_inr_per_kwh: Standard MSME HT industrial tariff rate (₹8.50 / kWh)
+    """
+    # kWh = kW * hours
+    idle_hours = minutes_idle / 60.0
+    idle_energy_wasted_kwh = round(idle_hours * idle_power_draw_kw, 2)
+    
+    # Ensure total_kwh encompasses at least the idle waste
+    effective_total_kwh = max(round(total_kwh, 2), idle_energy_wasted_kwh)
+    productive_kwh = max(0.0, round(effective_total_kwh - idle_energy_wasted_kwh, 2))
+    
+    financial_loss_inr = round(idle_energy_wasted_kwh * tariff_inr_per_kwh, 2)
+    
+    waste_percentage = 0.0
+    if effective_total_kwh > 0:
+        waste_percentage = round((idle_energy_wasted_kwh / effective_total_kwh) * 100, 1)
+
+    return {
+        "total_energy_kwh": effective_total_kwh,
+        "idle_energy_wasted_kwh": idle_energy_wasted_kwh,
+        "productive_energy_kwh": productive_kwh,
+        "tariff_rate_inr_per_kwh": tariff_inr_per_kwh,
+        "financial_loss_inr": financial_loss_inr,
+        "idle_duration_minutes": round(minutes_idle, 1),
+        "running_duration_minutes": round(minutes_running, 1),
+        "energy_waste_percentage": waste_percentage
+    }
+# --- Endpoint: GET /api/v1/analytics/energy-loss/{machine_id} ---
+@app.get(
+    "/api/v1/analytics/energy-loss/{machine_id}",
+    response_model=schemas.EnergyCostAnalyticsResponse,
+    tags=["Analytics"]
+)
+def get_energy_cost_analytics(
+    machine_id: str,
+    timeframe: str = Query("24h", pattern="^(15m|1h|24h)$"),
+    tariff_rate: float = Query(8.50, description="Industrial tariff per kWh in INR"),
+    db: Session = Depends(get_db)
+):
+    """
+    Computes idle energy loss, productive consumption, and financial penalty in INR.
+    """
+    machine = db.query(models.Machine).filter(models.Machine.machine_id == machine_id).first()
+    if not machine:
+        raise HTTPException(status_code=404, detail=f"Machine {machine_id} not registered.")
+
+    # Aggregate telemetry across selected timeframe
+    summary = TelemetryAggregator.compute_rolling_aggregate(db, machine_id, timeframe)
+
+    # Compute financial metrics
+    metrics = compute_energy_and_idle_loss(
+        total_kwh=summary.energy_consumed_kwh,
+        minutes_idle=summary.minutes_idle,
+        minutes_running=summary.minutes_running,
+        idle_power_draw_kw=1.65,
+        tariff_inr_per_kwh=tariff_rate
+    )
+
+    return schemas.EnergyCostAnalyticsResponse(
+        machine_id=machine_id,
+        timeframe=timeframe,
+        **metrics
+    )

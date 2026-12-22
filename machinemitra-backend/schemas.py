@@ -88,3 +88,41 @@ class MaintenanceLogOut(BaseModel):
     post_maintenance_health: float
 
     model_config = ConfigDict(from_attributes=True)
+
+    # --- Append to schemas.py ---
+
+class MachineEventOut(BaseModel):
+    id: int
+    machine_id: str
+    timestamp: datetime
+    event_type: str
+    severity: str
+    description: str
+    health_penalty: float
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DiagnosticRunResponse(BaseModel):
+    machine_id: str
+    diagnostics_timestamp: datetime
+    previous_health_score: float
+    updated_health_score: float
+    total_penalty: float
+    penalties_breakdown: dict
+    detected_events: List[MachineEventOut]
+    status: str
+
+
+
+class EnergyCostAnalyticsResponse(BaseModel):
+    machine_id: str
+    timeframe: str
+    total_energy_kwh: float
+    idle_energy_wasted_kwh: float
+    productive_energy_kwh: float
+    tariff_rate_inr_per_kwh: float
+    financial_loss_inr: float
+    idle_duration_minutes: float
+    running_duration_minutes: float
+    energy_waste_percentage: float
